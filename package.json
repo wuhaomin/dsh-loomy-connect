@@ -1,8 +1,8 @@
 {
   "name": "dsh-loomy-connect",
   "displayName": "DSH Loomy Connect",
-  "version": "0.2.2",
-  "description": "Use the models included with the Loomy desktop app in DeepSeek Harness with no configuration.",
+  "version": "0.3.0",
+  "description": "Use the models included with the Loomy, WorkBuddy and Trae desktop apps in DeepSeek Harness with no configuration.",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -35,6 +35,8 @@
     "dsh-plugin",
     "deepseek-harness",
     "loomy",
+    "workbuddy",
+    "trae",
     "model-provider"
   ],
   "engines": {

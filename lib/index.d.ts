@@ -77,12 +77,165 @@ declare class LoomyCatalog {
   refreshFromApi(credential: LoomyCredential, signal?: AbortSignal): Promise<void>;
   refreshFromFile(configFile?: string): Promise<void>;
 }
-interface LoomyShim {
+/**
+ * Shared upstream-protection guard for every provider this plugin proxies.
+ *
+ * The goal is to keep traffic inside a normal, human-like envelope so a local
+ * agent loop cannot trip an upstream rate limit or risk the account: a minimum
+ * gap between requests, bounded concurrency, minute/hour quotas, bounded
+ * exponential backoff with jitter on 429/5xx, and a circuit breaker that stops
+ * hammering an upstream that is already failing. It never forges device
+ * fingerprints or tries to evade platform controls — it simply avoids abuse.
+ *
+ * @module dsh-loomy-connect/guard
+ */
+type GuardErrorKind = 'quota_exceeded' | 'circuit_open' | 'rate_limited';
+type CircuitState = 'closed' | 'open' | 'half-open';
+interface GuardOptions {
+  /** Shortest gap between two accepted upstream calls, in milliseconds. */
+  minIntervalMs?: number;
+  /** Sliding-window request ceiling per minute. */
+  maxRequestsPerMinute?: number;
+  /** Sliding-window request ceiling per hour. */
+  maxRequestsPerHour?: number;
+  /** Maximum simultaneous in-flight upstream calls. */
+  maxConcurrency?: number;
+  /** Sliding-window estimated token ceiling per hour. */
+  maxTokensPerHour?: number;
+  /** Maximum retries when establishing an upstream connection. */
+  maxRetries?: number;
+  /** Base delay for exponential backoff, in milliseconds. */
+  retryBaseMs?: number;
+  /** Upper bound for one backoff delay, in milliseconds. */
+  retryMaxMs?: number;
+  /** Consecutive failures before the circuit opens. */
+  failureThreshold?: number;
+  /** How long the circuit stays open before a half-open probe. */
+  cooldownMs?: number;
+  /** Injectable clock for tests. */
+  now?: () => number;
+  /** Injectable cancellable sleep for tests. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+interface GuardStats {
+  /** Calls that reached an upstream attempt (retries excluded). */
+  requests: number;
+  /** Calls rejected before reaching an upstream (quota or circuit). */
+  rejected: number;
+  /** Retry attempts performed after a 429/5xx or transport error. */
+  retries: number;
+  /** Calls whose final upstream answer was not ok. */
+  failures: number;
+  circuit: CircuitState;
+  /** Requests in the last 60 seconds. */
+  requestsLastMinute: number;
+  /** Requests in the last 60 minutes. */
+  requestsLastHour: number;
+  /** Estimated tokens in the last 60 minutes. */
+  tokensLastHour: number;
+  /** Currently in-flight upstream calls. */
+  active: number;
+}
+declare class GuardError extends Error {
+  readonly kind: GuardErrorKind;
+  readonly retryAfterMs?: number | undefined;
+  constructor(kind: GuardErrorKind, message: string, retryAfterMs?: number | undefined);
+}
+/** Parse `Retry-After` in seconds or HTTP-date form; `undefined` when absent. */
+declare function parseRetryAfter(value: string | null, now?: () => number): number | undefined;
+/** Rough token estimate for quota accounting; deliberately conservative. */
+declare function estimateRequestTokens(body: string): number;
+/**
+ * One guard instance per upstream provider.
+ *
+ * `run` acquires a single slot for the whole logical request, including its
+ * retries, so retrying an upstream failure never amplifies the configured rate.
+ */
+declare class UpstreamGuard {
+  private readonly now;
+  private readonly sleep;
+  private readonly minIntervalMs;
+  private readonly maxRequestsPerMinute;
+  private readonly maxRequestsPerHour;
+  private readonly maxConcurrency;
+  private readonly maxTokensPerHour;
+  private readonly maxRetries;
+  private readonly retryBaseMs;
+  private readonly retryMaxMs;
+  private readonly failureThreshold;
+  private readonly cooldownMs;
+  private requestTimes;
+  private tokenTimes;
+  private active;
+  private concurrencyWaiters;
+  private lastAcceptedAt;
+  private queue;
+  private consecutiveFailures;
+  private openedAt;
+  private state;
+  private halfOpenInFlight;
+  private requests;
+  private rejected;
+  private retries;
+  private failures;
+  constructor(options?: GuardOptions);
+  /** A snapshot of the guard's counters, safe to expose in a status document. */
+  stats(): GuardStats;
+  /** Forget all counters and close the circuit (for status-card refresh). */
+  reset(): void;
+  /**
+   * Execute one upstream call under the guard.
+   *
+   * Retries only the *connection-establishment* phase: once a 2xx response is
+   * returned, its body is streamed to the caller and is never replayed.
+   */
+  run(estimatedTokens: number, attempt: () => Promise<Response>, signal?: AbortSignal): Promise<Response>;
+  private prune;
+  private refreshCircuit;
+  /**
+   * Serialize admission so the minimum interval and the concurrency ceiling
+   * cannot be raced by parallel requests arriving in the same tick.
+   */
+  private acquire;
+  private wakeConcurrencyWaiters;
+  /** Returns true when another attempt should be made. */
+  private backoff;
+}
+/** Build a fixed header set; callers cannot smuggle arbitrary headers upstream. */
+declare function normalizeHeaders(entries: Record<string, string | undefined>): Record<string, string>;
+/** Guard options parsed from environment variables, shared by all providers. */
+declare function guardOptionsFromEnv(): GuardOptions;
+interface GatewayHandler<Credential = unknown> {
+  /** Provider id used in the `/v1/models` payload. */
+  provider: string;
+  /** Current model ids DSH is allowed to request. */
+  models(): readonly {
+    id: string;
+  }[];
+  /** Resolve the provider's own credential from disk, on demand. */
+  credential(): Promise<Credential>;
+  /** Normalize an OpenAI chat-completions body for this provider's upstream. */
+  prepareBody(source: string): string;
+  /** Send the normalized body upstream and return the raw SSE response. */
+  chatStream(credential: Credential, body: string, signal: AbortSignal): Promise<Response>;
+  /** Per-provider protection guard. */
+  guard: UpstreamGuard;
+  logger?: {
+    warn(...args: unknown[]): void;
+  };
+}
+interface ProviderGateway {
   ready: Promise<void>;
   baseUrl(): string;
   token(): string;
   close(): Promise<void>;
 }
+/** Keep session-shaped strings and upstream details out of local error replies. */
+declare function redactUpstreamError(value: unknown): string;
+declare function createProviderGateway<Credential>(options: {
+  handler: GatewayHandler<Credential>;
+}): ProviderGateway;
+type LoomyShim = ProviderGateway;
 /**
  * Where the desktop app's auth file lives. A thunk is accepted so the value the
  * Plugin configuration card writes takes effect on the next request instead of
@@ -95,6 +248,8 @@ interface LoomyShimOptions {
   logger?: {
     warn(...args: unknown[]): void;
   };
+  /** Override the Loomy upstream guard (defaults to env-configured guard). */
+  guard?: UpstreamGuard;
 }
 /** Resolve a possibly-dynamic auth-file location at call time. */
 declare function resolveAuthFile(value: LoomyAuthFile | undefined): string | undefined;
@@ -153,6 +308,248 @@ declare function loopbackHost(value: string | undefined): boolean;
  * client pi-ai drives) send no `Origin` at all and pass.
  */
 declare function loopbackOrigin(value: string | undefined): boolean;
+/** Minimal model shape a provider's catalog exposes to the adapter. */
+interface ProviderModel {
+  id: string;
+  name: string;
+  contextWindow?: number;
+  maxTokens?: number;
+  supportsImages?: boolean;
+  reasoning?: boolean;
+  /** Language-neutral billing multiplier, e.g. `x0.79`. */
+  rate?: string;
+  /** Promotional label, e.g. 限时免费. */
+  promo?: string;
+}
+interface ProviderAdapterOptions {
+  provider: string;
+  displayName: string;
+  models(): readonly ProviderModel[];
+  /** Per-process gateway secret, never the desktop app's session token. */
+  token(): string;
+  host?: LoomyAdapterHost;
+}
+/** Build the adapter pointing at a provider's own loopback gateway. */
+declare function createProviderGatewayAdapter(options: ProviderAdapterOptions & {
+  baseUrl(): string;
+}): PiAiAdapter;
+declare const WORKBUDDY_AUTH_FILE_ENV = "WORKBUDDY_AUTH_FILE";
+declare const WORKBUDDY_TOKEN_ENV = "WORKBUDDY_TOKEN";
+interface WorkBuddyCredential {
+  accessToken: string;
+  refreshToken?: string;
+  /** Epoch milliseconds, when the on-disk document carries an expiry. */
+  expiresAtMs?: number;
+  uid?: string;
+  domain?: string;
+  enterpriseId?: string;
+  nickname?: string;
+}
+interface WorkBuddyRefreshOutcome {
+  accessToken: string;
+  refreshToken?: string;
+  expiresInSec?: number;
+  domain?: string;
+}
+interface WorkBuddyAuthStatus {
+  state: 'signed-in' | 'signed-out';
+  account?: string;
+  expiresAtMs?: number;
+}
+/** Platform-default candidate paths for the WorkBuddy desktop auth file. */
+declare function defaultWorkBuddyAuthCandidates(): string[];
+/** Parse either the nested OAuth document or the flat panel document. */
+declare function parseWorkBuddyAuth(text: string): WorkBuddyCredential | undefined;
+interface WorkBuddyAuthStoreOptions {
+  authFile?: () => string | undefined;
+  refresh?: (credential: WorkBuddyCredential) => Promise<WorkBuddyRefreshOutcome>;
+}
+/**
+ * Resolves the active credential at request time, with a single-flight refresh
+ * when the access token is near expiry. Never writes to the desktop app's files.
+ */
+declare class WorkBuddyAuthStore {
+  private readonly options;
+  private cached;
+  private refreshInFlight;
+  constructor(options?: WorkBuddyAuthStoreOptions);
+  private candidates;
+  private readDisk;
+  /** Read-only sign-in summary, never refreshes and never throws. */
+  status(): Promise<WorkBuddyAuthStatus>;
+  /** Current credential without refreshing. */
+  current(): Promise<WorkBuddyCredential | undefined>;
+  /** Credential ready for an upstream call, refreshed once if near expiry. */
+  resolve(): Promise<WorkBuddyCredential>;
+}
+/** Chat headers: the refresh token must never accompany a chat request. */
+declare function workbuddyChatHeaders(credential: WorkBuddyCredential): Record<string, string>;
+/** Normalize an OpenAI chat body for the WorkBuddy upstream. */
+declare function prepareWorkBuddyBody(source: string): string;
+declare class WorkBuddyUpstreamClient {
+  chatStream(credential: WorkBuddyCredential, body: string, signal?: AbortSignal): Promise<Response>;
+  refreshToken(credential: WorkBuddyCredential): Promise<WorkBuddyRefreshOutcome>;
+  /** Fetch the account's CLI-agent model roster. */
+  models(credential: WorkBuddyCredential): Promise<readonly ProviderModel[]>;
+  /** Aggregated remaining credits, for the status card. */
+  credits(credential: WorkBuddyCredential): Promise<number | undefined>;
+}
+/** Parse the `data` object of WorkBuddy's `/console/enterprises/personal/models`. */
+declare function parseWorkBuddyModels(text: string): readonly ProviderModel[];
+/** Offline fallback CLI roster observed on the CN endpoint. */
+declare const FALLBACK_WORKBUDDY_MODELS: readonly ProviderModel[];
+declare class WorkBuddyCatalog {
+  private served;
+  current(): readonly ProviderModel[];
+  refreshFromApi(client: WorkBuddyUpstreamClient, credential: WorkBuddyCredential): Promise<void>;
+}
+declare const WORKBUDDY_PROVIDER = "workbuddy";
+declare const WORKBUDDY_DISPLAY_NAME = "WorkBuddy";
+interface WorkBuddyProviderStatus extends WorkBuddyAuthStatus {
+  modelCount: number;
+  guard: GuardStats;
+}
+interface WorkBuddyProvider {
+  gateway: ProviderGateway;
+  adapter: PiAiAdapter;
+  catalog: WorkBuddyCatalog;
+  auth: WorkBuddyAuthStore;
+  guard: UpstreamGuard;
+  status(): Promise<WorkBuddyProviderStatus>;
+  refresh(): Promise<void>;
+}
+interface WorkBuddyProviderOptions {
+  authFile?: () => string | undefined;
+  guard?: UpstreamGuard;
+  logger?: {
+    warn(...args: unknown[]): void;
+  };
+  host?: LoomyAdapterHost;
+}
+declare function createWorkBuddyProvider(options?: WorkBuddyProviderOptions): WorkBuddyProvider;
+declare const TRAE_AUTH_FILE_ENV = "TRAE_AUTH_FILE";
+declare const TRAE_TOKEN_ENV = "TRAE_TOKEN";
+declare const TRAE_EDITION_ENV = "TRAE_EDITION";
+type TraeEdition = 'cn' | 'solo' | 'sg' | 'solo-sg';
+interface TraeCredential {
+  token: string;
+  refreshToken?: string;
+  userId?: string;
+  expiredAtMs?: number;
+  edition: TraeEdition;
+  /** Stable machine/device identifiers derived from the local profile. */
+  machineId: string;
+  deviceId: string;
+  osVersion: string;
+  deviceType: string;
+}
+interface TraeRefreshOutcome {
+  token: string;
+  refreshToken?: string;
+  expiredAtMs?: number;
+}
+interface TraeAuthStatus {
+  state: 'signed-in' | 'signed-out';
+  edition?: TraeEdition;
+  account?: string;
+  expiredAtMs?: number;
+}
+/** Candidate `storage.json` paths, ordered by edition. */
+declare function defaultTraeAuthCandidates(): {
+  edition: TraeEdition;
+  path: string;
+}[];
+declare function parseTraeAuthText(text: string): {
+  token: string;
+  refreshToken?: string;
+  userId?: string;
+  expiredAtMs?: number;
+  device: {
+    telemetryMachineId?: string;
+    telemetryDevDeviceId?: string;
+    telemetrySqmId?: string;
+  };
+} | undefined;
+interface TraeAuthStoreOptions {
+  authFile?: () => string | undefined;
+  edition?: () => TraeEdition | undefined;
+  refresh?: (credential: TraeCredential) => Promise<TraeRefreshOutcome>;
+}
+declare class TraeAuthStore {
+  private readonly options;
+  private cached;
+  private refreshInFlight;
+  private readonly processDevice;
+  constructor(options?: TraeAuthStoreOptions);
+  private candidates;
+  private readDisk;
+  status(): Promise<TraeAuthStatus>;
+  current(): Promise<TraeCredential | undefined>;
+  resolve(): Promise<TraeCredential>;
+}
+/** Refresh endpoint host and client id per edition. */
+declare function traeRefreshTarget(edition: TraeEdition): {
+  host: string;
+  clientId: string;
+};
+/** Decode a `tc`-prefixed base64 value back to its UTF-8 JSON text. */
+declare function decodeTcValue(base64: string): string | undefined;
+/**
+ * Split arbitrary SSE bytes into events and emit OpenAI frames.
+ *
+ * Handles both CN frames (`event:output` + `data:…` + blank line) and SG frames
+ * that carry no `event:` line, by dispatching as soon as a data line identifies
+ * itself. Queue notices are dropped rather than injected into the assistant
+ * text, so they cannot pollute the conversation history.
+ */
+declare function createTraeSseTransformer(model: string): TransformStream<Uint8Array, Uint8Array>;
+declare function traeApiBase(edition: TraeEdition): string;
+/** Fixed header set shared by Trae requests; device fields never rotate. */
+declare function traeHeaders(credential: TraeCredential): Record<string, string>;
+/** Convert an OpenAI chat-completions body into Trae's `/api/ide/v1/chat` body. */
+declare function prepareTraeBody(source: string): string;
+declare class TraeUpstreamClient {
+  /** POST the chat endpoint, translating Trae's SSE into OpenAI frames. */
+  chatStream(credential: TraeCredential, body: string, signal?: AbortSignal): Promise<Response>;
+  /** GET the account's available model configs. */
+  models(credential: TraeCredential): Promise<readonly ProviderModel[]>;
+  /** Refresh an expiring JWT in memory; never writes back to storage.json. */
+  refreshToken(credential: TraeCredential): Promise<TraeRefreshOutcome>;
+}
+/** Parse Trae's `model_configs` list into provider models. */
+declare function parseTraeModels(text: string): readonly ProviderModel[];
+/** Offline fallback for Trae CN's commonly available models. */
+declare const FALLBACK_TRAE_MODELS: readonly ProviderModel[];
+declare class TraeCatalog {
+  private served;
+  current(): readonly ProviderModel[];
+  refreshFromApi(client: TraeUpstreamClient, credential: TraeCredential): Promise<void>;
+}
+declare const TRAE_PROVIDER = "trae";
+declare const TRAE_DISPLAY_NAME = "Trae";
+interface TraeProviderStatus extends TraeAuthStatus {
+  modelCount: number;
+  guard: GuardStats;
+}
+interface TraeProvider {
+  gateway: ProviderGateway;
+  adapter: PiAiAdapter;
+  catalog: TraeCatalog;
+  auth: TraeAuthStore;
+  guard: UpstreamGuard;
+  status(): Promise<TraeProviderStatus>;
+  refresh(): Promise<void>;
+}
+interface TraeProviderOptions {
+  authFile?: () => string | undefined;
+  edition?: () => 'cn' | 'solo' | 'sg' | 'solo-sg' | undefined;
+  guard?: UpstreamGuard;
+  logger?: {
+    warn(...args: unknown[]): void;
+  };
+  host?: LoomyAdapterHost;
+}
+declare function createTraeProvider(options?: TraeProviderOptions): TraeProvider;
 /**
  * Read Loomy's own points summary straight off disk.
  *
@@ -232,9 +629,31 @@ interface LoomyWebModel {
    */
   contextWindow?: number;
 }
+/** A provider's guard counters, safe to display without any credential data. */
+interface GuardWebStats {
+  requests: number;
+  rejected: number;
+  retries: number;
+  failures: number;
+  circuit: 'closed' | 'open' | 'half-open';
+  requestsLastMinute: number;
+  requestsLastHour: number;
+  tokensLastHour: number;
+  active: number;
+}
+/** One of the providers this plugin exposes to DSH. */
+interface ProviderWebStatus {
+  id: 'loomy' | 'workbuddy' | 'trae';
+  displayName: string;
+  state: 'signed-in' | 'signed-out';
+  account?: string;
+  modelCount: number;
+  guard?: GuardWebStats;
+}
 /** The JSON document the plugin card renders. */
 type LoomyWebStatus = {
   status: 'signed-out';
+  providers?: ProviderWebStatus[];
 } | {
   status: 'signed-in';
   /** Masked sign-in identity (Loomy stores a masked phone number). */
@@ -245,9 +664,11 @@ type LoomyWebStatus = {
   models?: LoomyWebModel[];
   points?: LoomyWebPoints;
   pointsError?: string;
+  providers?: ProviderWebStatus[];
 } | {
   status: 'error';
   message: string;
+  providers?: ProviderWebStatus[];
 };
 /** Constructor dependencies. */
 interface LoomyStatusRouteOptions {
@@ -264,6 +685,8 @@ interface LoomyStatusRouteOptions {
    * explicit refresh only — the card's polling pass must stay cheap.
    */
   refresh?: () => Promise<void>;
+  /** Sign-in state and guard counters for every provider this plugin serves. */
+  providers?: () => Promise<ProviderWebStatus[]>;
 }
 /**
  * Assemble the card's status document.
@@ -291,14 +714,46 @@ declare const inject: string[];
 declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
   authFile: Schema<string, string, "plain">;
   configFile: Schema<string, string, "plain">;
+  workbuddyAuthFile: Schema<string, string, "plain">;
+  traeAuthFile: Schema<string, string, "plain">;
+  traeEdition: Schema<string, string, "plain">;
+  providers: Schema<Schemastery.ObjectS<NoInfer<{
+    loomy: Schema<boolean, boolean, "defined">;
+    workbuddy: Schema<boolean, boolean, "defined">;
+    trae: Schema<boolean, boolean, "defined">;
+  }>>, Schemastery.ObjectT<NoInfer<{
+    loomy: Schema<boolean, boolean, "defined">;
+    workbuddy: Schema<boolean, boolean, "defined">;
+    trae: Schema<boolean, boolean, "defined">;
+  }>>, "defined">;
 }>>, Schemastery.ObjectT<NoInfer<{
   authFile: Schema<string, string, "plain">;
   configFile: Schema<string, string, "plain">;
+  workbuddyAuthFile: Schema<string, string, "plain">;
+  traeAuthFile: Schema<string, string, "plain">;
+  traeEdition: Schema<string, string, "plain">;
+  providers: Schema<Schemastery.ObjectS<NoInfer<{
+    loomy: Schema<boolean, boolean, "defined">;
+    workbuddy: Schema<boolean, boolean, "defined">;
+    trae: Schema<boolean, boolean, "defined">;
+  }>>, Schemastery.ObjectT<NoInfer<{
+    loomy: Schema<boolean, boolean, "defined">;
+    workbuddy: Schema<boolean, boolean, "defined">;
+    trae: Schema<boolean, boolean, "defined">;
+  }>>, "defined">;
 }>>, "plain">;
 /** Config as seen inside {@link apply}. */
 interface ConfigShape {
   authFile?: string;
   configFile?: string;
+  workbuddyAuthFile?: string;
+  traeAuthFile?: string;
+  traeEdition?: string;
+  providers?: {
+    loomy?: boolean;
+    workbuddy?: boolean;
+    trae?: boolean;
+  };
 }
 /**
  * Settings namespace owning this provider's configuration section.
@@ -310,4 +765,4 @@ interface ConfigShape {
  */
 declare const LOOMY_SETTINGS_NS = "loomy";
 declare function apply(ctx: Context, config?: ConfigShape): void;
-export { Config, ConfigShape, LOOMY_API_BASE, LOOMY_AUTH_SESSION_KEY, LOOMY_POINTS_KEY, LOOMY_PROVIDER, LOOMY_SETTINGS_NS, LOOMY_STATUS_PATH, type LoomyAdapter, type LoomyAuthFile, LoomyCatalog, type LoomyCredential, type LoomyModel, type LoomyPointsSummary, type LoomyShim, type LoomyShimOptions, type LoomyStatusRouteOptions, LoomyUpstreamClient, type LoomyWebPoints, type LoomyWebStatus, apply, createLoomyAdapter, createLoomyShim, defaultLoomyAuthPath, defaultLoomyConfigPath, defaultLoomyLocalStorageDir, extractLoomyAuthSessions, extractLoomyPoints, inject, loomyStatusHandler, loomyWebStatus, loopbackHost, loopbackOrigin, name, newestLoomyPoints, parseLoomyApiModels, parseLoomyAuth, parseLoomyModels, parseLoomyPointsRecord, prepareLoomyBody, readLoomyCredential, readLoomyPoints, readLoomySessionFromStorage, registerLoomyStatusRoute, resetLoomyPointsCache, resolveAuthFile };
+export { type CircuitState, Config, ConfigShape, FALLBACK_TRAE_MODELS, FALLBACK_WORKBUDDY_MODELS, type GatewayHandler, GuardError, type GuardErrorKind, type GuardOptions, type GuardStats, type GuardWebStats, LOOMY_API_BASE, LOOMY_AUTH_SESSION_KEY, LOOMY_POINTS_KEY, LOOMY_PROVIDER, LOOMY_SETTINGS_NS, LOOMY_STATUS_PATH, type LoomyAdapter, type LoomyAuthFile, LoomyCatalog, type LoomyCredential, type LoomyModel, type LoomyPointsSummary, type LoomyShim, type LoomyShimOptions, type LoomyStatusRouteOptions, LoomyUpstreamClient, type LoomyWebPoints, type LoomyWebStatus, type ProviderAdapterOptions, type ProviderGateway, type ProviderModel, type ProviderWebStatus, TRAE_AUTH_FILE_ENV, TRAE_DISPLAY_NAME, TRAE_EDITION_ENV, TRAE_PROVIDER, TRAE_TOKEN_ENV, type TraeAuthStatus, TraeAuthStore, TraeCatalog, type TraeCredential, type TraeEdition, type TraeProvider, TraeUpstreamClient, UpstreamGuard, WORKBUDDY_AUTH_FILE_ENV, WORKBUDDY_DISPLAY_NAME, WORKBUDDY_PROVIDER, WORKBUDDY_TOKEN_ENV, type WorkBuddyAuthStatus, WorkBuddyAuthStore, WorkBuddyCatalog, type WorkBuddyCredential, type WorkBuddyProvider, WorkBuddyUpstreamClient, apply, createLoomyAdapter, createLoomyShim, createProviderGateway, createProviderGatewayAdapter, createTraeProvider, createTraeSseTransformer, createWorkBuddyProvider, decodeTcValue, defaultLoomyAuthPath, defaultLoomyConfigPath, defaultLoomyLocalStorageDir, defaultTraeAuthCandidates, defaultWorkBuddyAuthCandidates, estimateRequestTokens, extractLoomyAuthSessions, extractLoomyPoints, guardOptionsFromEnv, inject, loomyStatusHandler, loomyWebStatus, loopbackHost, loopbackOrigin, name, newestLoomyPoints, normalizeHeaders, parseLoomyApiModels, parseLoomyAuth, parseLoomyModels, parseLoomyPointsRecord, parseRetryAfter, parseTraeAuthText, parseTraeModels, parseWorkBuddyAuth, parseWorkBuddyModels, prepareLoomyBody, prepareTraeBody, prepareWorkBuddyBody, readLoomyCredential, readLoomyPoints, readLoomySessionFromStorage, redactUpstreamError, registerLoomyStatusRoute, resetLoomyPointsCache, resolveAuthFile, traeApiBase, traeHeaders, traeRefreshTarget, workbuddyChatHeaders };

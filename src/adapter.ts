@@ -79,7 +79,8 @@ export function createLoomyAdapter(catalog: LoomyCatalog, shim: LoomyShim, host:
   const profile: ResolvedPiAiProviderProfile = {
     provider: LOOMY_PROVIDER, displayName: 'Loomy', streamIdleTimeoutMs: 1_200_000,
     retryPolicy: resolveRetryPolicy(undefined, 'dsh-loomy-connect retryPolicy'), configuredMaxTokens: new Map(), modelErrors: new Map(),
-    maxRequestImageBytes: 20_971_520, requestImagePixelBudget: 4_194_304, requestImageMaxBytes: 1_048_576, piProvider: provider,
+    maxRequestImageBytes: 20_971_520, maxRequestImages: 10, imageOffloadCountQuantum: 10,
+    requestImagePixelBudget: 4_194_304, requestImageMaxBytes: 1_048_576, piProvider: provider,
   }
   let profiles = new Map([[LOOMY_PROVIDER, profile]])
   const adapter = new PiAiAdapter({

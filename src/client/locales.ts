@@ -2,7 +2,7 @@
 
 export const en = {
   title: 'DSH Loomy Connect',
-  intro: 'Use the models included in the Loomy desktop app directly in DSH — zero configuration, ready out of the box.',
+  intro: 'Use the models included in Loomy, WorkBuddy and Trae desktop apps directly in DSH — zero configuration, ready out of the box.',
   expand: 'Expand',
   collapse: 'Collapse',
   loading: 'Loading account…',
@@ -21,6 +21,12 @@ export const en = {
   pointsError: 'Points unavailable: {message}',
   tabPoints: 'Points',
   tabModels: 'Models',
+  tabSources: 'Providers',
+  sourceSignedIn: 'Signed in',
+  sourceSignedOut: 'Not signed in',
+  sourceModels: '{count} models',
+  sourceGuard: 'Requests {hour}/h · blocked {blocked} · circuit {circuit}',
+  sourceHint: 'Each provider is rate-limited, bounded in concurrency and backed off on 429/5xx to protect your account.',
   modelsHeading: 'Models',
   modelsTag: '{count} chat models',
   modelsContext: 'Context {size}',
@@ -37,7 +43,7 @@ export const en = {
 
 export const zh = {
   title: 'DSH Loomy Connect',
-  intro: '在 DSH 中直接使用 Loomy 桌面 App 包含的模型，开箱即用，无需额外配置。',
+  intro: '在 DSH 中直接使用 Loomy、WorkBuddy 与 Trae 桌面 App 包含的模型，开箱即用，无需额外配置。',
   expand: '展开',
   collapse: '收起',
   loading: '正在读取账号…',
@@ -56,6 +62,12 @@ export const zh = {
   pointsError: '积分查询失败：{message}',
   tabPoints: '积分',
   tabModels: '模型',
+  tabSources: '代理来源',
+  sourceSignedIn: '已登录',
+  sourceSignedOut: '未登录',
+  sourceModels: '{count} 个模型',
+  sourceGuard: '近 1 小时 {hour} 次 · 拦截 {blocked} 次 · 熔断 {circuit}',
+  sourceHint: '每个来源均启用限速、并发上限与 429/5xx 退避，保护账号不被异常流量触发风控。',
   modelsHeading: '模型',
   modelsTag: '{count} 个可对话',
   modelsContext: '上下文 {size}',

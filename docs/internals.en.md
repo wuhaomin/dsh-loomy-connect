@@ -13,6 +13,7 @@ For maintainers and DSH plugin authors. Usage-level documentation lives in [READ
 - [Browser bundle loading is not validated at startup](#browser-bundle-loading-is-not-validated-at-startup)
 - [Status endpoint](#status-endpoint)
 - [Credits: where the numbers come from](#credits-where-the-numbers-come-from)
+- [Multiple providers and the upstream guard](#multiple-providers-and-the-upstream-guard)
 - [Security implementation](#security-implementation)
 - [Public API](#public-api)
 - [Project layout](#project-layout)
@@ -23,23 +24,22 @@ For maintainers and DSH plugin authors. Usage-level documentation lives in [READ
 A dual-surface (host + browser) cordis plugin.
 
 ```
-┌─ Host (Node) ──────────────────────────────────────────┐
-│                                                        │
-│  catalog.ts ── reads Loomy's model manifest            │
-│      │                                                 │
-│      ▼                                                 │
-│  shim.ts ── 127.0.0.1:<ephemeral>, Bearer-protected    │
-│      │        reads session from disk per request      │
-│      ▼                                                 │
-│  adapter.ts ── pi-ai provider ──► ctx.llm             │
-│                                                        │
-│  web-status.ts ── GET /plugins/dsh-loomy-connect/status│
-└────────────────────────┬───────────────────────────────┘
+┌─ Host (Node) ────────────────────────────────────────────────────┐
+│                                                                 │
+│  catalog.ts ── Loomy model manifest ──┐                          │
+│  providers/workbuddy/* ───────────────┼─► gateway.ts ──► guard.ts│
+│  providers/trae/* ────────────────────┘   127.0.0.1:<ephemeral>  │
+│        │                                  Bearer + guard        │
+│        ▼                                                        │
+│  adapter.ts / providers/adapter.ts ── pi-ai ──► ctx.llm         │
+│                                                                 │
+│  web-status.ts ── GET /plugins/dsh-loomy-connect/status          │
+└────────────────────────┬────────────────────────────────────────┘
                          │ same-origin JSON (no tokens)
-┌────────────────────────▼─ Browser ─────────────────────┐
-│  client/index.tsx ── slots.inject('settings.plugin.item')│
-│  LoomyPluginCard.tsx ── renders status                 │
-└────────────────────────────────────────────────────────┘
+┌────────────────────────▼─ Browser ───────────────────────────────┐
+│  client/index.tsx ── slots.inject('settings.plugin.item')         │
+│  LoomyPluginCard.tsx ── Points / Models / Providers              │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
 ## Host half
@@ -49,13 +49,18 @@ A dual-surface (host + browser) cordis plugin.
 | `src/auth.ts` | Resolves and parses Loomy's sign-in session (`session`, `userid`, masked `phone`) |
 | `src/catalog.ts` | Parses `provider.imodel.models` from Loomy's manifest; keeps models whose output includes text; falls back to a pinned list |
 | `src/upstream.ts` | Calls Loomy's OpenAI-compatible endpoint and normalises the request body |
-| `src/shim.ts` | Loopback gateway: injects credentials, streams SSE, enforces host/origin/auth checks |
-| `src/adapter.ts` | Builds the pi-ai provider and registers it with DSH's `llm` seam |
+| `src/shim.ts` | Loomy loopback gateway (delegates to `gateway.ts`) |
+| `src/gateway.ts` | Shared loopback gateway for all three providers |
+| `src/guard.ts` | Rate limit, quotas, concurrency cap, backoff and circuit breaker |
+| `src/adapter.ts` | Builds the Loomy pi-ai provider and registers it with DSH's `llm` seam |
+| `src/providers/adapter.ts` | Shared pi-ai provider factory for WorkBuddy and Trae |
+| `src/providers/workbuddy/*` | WorkBuddy credential, catalog, upstream and provider assembly |
+| `src/providers/trae/*` | Trae credential, local `tc` decoding, SSE conversion and provider assembly |
 | `src/points.ts` | Reads Loomy's `localStorage` credits cache from LevelDB |
 | `src/web-status.ts` | Assembles and serves the browser card's status document |
 | `src/leveldb.ts` | LevelDB `localStorage` reader shared by both halves |
 
-The gateway listens on an ephemeral port on `127.0.0.1` with a per-process random secret. DSH holds only that secret; the Loomy session token is resolved from disk inside the gateway on each request and never leaves it.
+Each gateway listens on an ephemeral port on `127.0.0.1` with a per-process random secret. DSH holds only those secrets; desktop session tokens are resolved from disk inside the gateways on each request and never leave them.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -156,13 +161,13 @@ GET /plugins/dsh-loomy-connect/status
 
 `GET` only (otherwise `405`); `Host` must be loopback and a browser-sent `Origin` must be loopback too (otherwise `403`). The response carries no credential material, and error messages are redaction-filtered.
 
-Response — a discriminated union on `status`:
+Response — a discriminated union on `status`, optionally carrying per-provider sign-in state and guard counters:
 
 ```ts
 type LoomyWebStatus =
-  | { status: 'signed-out' }
-  | { status: 'signed-in'; account?: string; modelCount: number; points?: LoomyWebPoints; pointsError?: string }
-  | { status: 'error'; message: string }
+  | { status: 'signed-out'; providers?: ProviderWebStatus[] }
+  | { status: 'signed-in'; account?: string; modelCount: number; points?: LoomyWebPoints; pointsError?: string; providers?: ProviderWebStatus[] }
+  | { status: 'error'; message: string; providers?: ProviderWebStatus[] }
 ```
 
 ```ts
@@ -188,12 +193,26 @@ LevelDB is an append-only log, so superseded values for a key remain in the file
 - memoizes on directory mtime/size so polling does not re-read multi-megabyte logs;
 - returns `undefined` — never a synthetic `0` — when no cache exists.
 
+## Multiple providers and the upstream guard
+
+`cordis.patch.yml` inserts `llm-loomy`, `llm-workbuddy` and `llm-trae` loader entries pointing at the same plugin module. `apply()` starts an independent loopback gateway, catalog and `UpstreamGuard` per enabled provider, registering each adapter and configurable provider separately. `Config.providers` can disable any one of them.
+
+| Provider | Credential source | Upstream | Protocol conversion |
+|---|---|---|---|
+| `loomy` | `auth-session.json` / LevelDB `loomy-auth-session` | `https://loomyad.xunfei.cn/api/v1` | OpenAI-compatible; `developer` → `system` |
+| `workbuddy` | `CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info` | `https://copilot.tencent.com` or `https://www.workbuddy.ai` | OpenAI-compatible; `developer` → `system`, flattened `tool_choice`, fixed CLI headers |
+| `trae` | `iCubeAuthInfo://icube.cloudide` in `<edition>/User/globalStorage/storage.json` | `https://trae-api-cn.mchost.guru` or `https://a0ai-api-sg.byteintlapi.com` | OpenAI body → Trae `/api/ide/v1/chat`; Trae SSE → OpenAI chunks |
+
+WorkBuddy and Trae token refreshes stay in memory and are never written back to desktop app files. Trae's device headers are derived once from local `telemetry` so they remain stable instead of rotating per request.
+
+One `UpstreamGuard` slot covers an entire logical request including retries, so retries never amplify the configured rate. 429/5xx and transport errors use jittered exponential backoff honoring `Retry-After`; consecutive failures open the circuit until a half-open probe succeeds. Rejections return `429` (quota) or `503` (circuit) with `Retry-After`. Defaults and environment overrides are listed in [README.en.md](../README.en.md#account-protection).
+
 ## Security implementation
 
 | Boundary | Where |
 |---|---|
-| Bind to `127.0.0.1` only | `src/shim.ts`, host passed when the listener is created |
-| Random secret + `timingSafeEqual` | `src/shim.ts`, `randomBytes(32)` at process start |
+| Bind to `127.0.0.1` only | `src/gateway.ts`, host passed when the listener is created |
+| Random secret + `timingSafeEqual` | `src/gateway.ts`, `randomBytes(32)` per gateway at process start |
 | Loopback `Host` check | `src/loopback.ts` → `loopbackHost()` |
 | Loopback `Origin` + `application/json` | `src/loopback.ts` → `loopbackOrigin()` |
 | Session token never leaves the gateway | `src/shim.ts`, resolved from disk per request |
@@ -208,6 +227,11 @@ Re-exported from the package root for reuse and testing:
 | `name`, `inject`, `Config`, `apply` | Plugin entry points |
 | `createLoomyAdapter`, `LOOMY_PROVIDER`, `LoomyAdapter` | Provider adapter |
 | `createLoomyShim`, `resolveAuthFile`, `LoomyShim`, `LoomyShimOptions` | Gateway |
+| `createProviderGateway`, `redactUpstreamError`, `GatewayHandler`, `ProviderGateway` | Shared gateway |
+| `UpstreamGuard`, `GuardError`, `guardOptionsFromEnv`, `normalizeHeaders`, `parseRetryAfter`, `estimateRequestTokens` | Upstream guard |
+| `createProviderGatewayAdapter`, `ProviderModel`, `ProviderAdapterOptions` | Adapter factory for non-Loomy providers |
+| `createWorkBuddyProvider`, `WorkBuddyAuthStore`, `WorkBuddyUpstreamClient`, `WorkBuddyCatalog`, `parseWorkBuddyAuth`, `parseWorkBuddyModels`, `prepareWorkBuddyBody` | WorkBuddy driver |
+| `createTraeProvider`, `TraeAuthStore`, `TraeUpstreamClient`, `TraeCatalog`, `createTraeSseTransformer`, `decodeTcValue`, `parseTraeAuthText`, `parseTraeModels`, `prepareTraeBody` | Trae driver |
 | `LoomyCatalog`, `parseLoomyApiModels`, `parseLoomyModels`, `LoomyModel` | Model discovery |
 | `defaultLoomyAuthPath`, `defaultLoomyConfigPath`, `LOOMY_AUTH_SESSION_KEY`, `extractLoomyAuthSessions`, `parseLoomyAuth`, `readLoomyCredential`, `readLoomySessionFromStorage`, `LoomyCredential` | Sign-in state |
 | `LOOMY_API_BASE`, `LoomyUpstreamClient`, `prepareLoomyBody` | Upstream client |
@@ -220,13 +244,18 @@ Re-exported from the package root for reuse and testing:
 
 | Path | Purpose |
 |---|---|
-| `cordis.patch.yml` | DSH profile patch inserting the `llm-loomy` entry |
+| `cordis.patch.yml` | DSH profile patch inserting the `llm-loomy` / `llm-workbuddy` / `llm-trae` entries |
 | `src/index.ts` | Plugin entry: `name` / `inject` / `Config` / `apply` |
 | `src/auth.ts` | Read-only Loomy sign-in state, platform path detection |
 | `src/catalog.ts` | Model discovery: API first, config file and snapshot as fallbacks |
 | `src/upstream.ts` | Loomy upstream call and request-body normalisation |
-| `src/shim.ts` | Credential-protected loopback gateway |
-| `src/adapter.ts` | pi-ai provider registered into DSH's `llm` seam |
+| `src/shim.ts` | Loomy loopback gateway (delegates to `gateway.ts`) |
+| `src/gateway.ts` | Shared loopback gateway for all three providers |
+| `src/guard.ts` | Shared rate limit, concurrency, quota, backoff and circuit breaker |
+| `src/adapter.ts` | Loomy pi-ai provider registered into DSH's `llm` seam |
+| `src/providers/adapter.ts` | pi-ai provider factory for WorkBuddy and Trae |
+| `src/providers/workbuddy/` | WorkBuddy credential, catalog, upstream and provider |
+| `src/providers/trae/` | Trae credential, `tc` decoder, SSE converter, upstream and provider |
 | `src/loopback.ts` | Shared loopback Host/Origin guards |
 | `src/points.ts` | Credits read from Loomy's LevelDB `localStorage` cache |
 | `src/leveldb.ts` | LevelDB `localStorage` reader shared by sign-in and credits |

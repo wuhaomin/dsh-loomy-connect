@@ -15,7 +15,7 @@ import type { LoomyCredential } from './auth.ts'
 import { loopbackHost, loopbackOrigin } from './loopback.ts'
 import type { LoomyPointsSummary } from './points.ts'
 import { LOOMY_STATUS_PATH } from './status-paths.ts'
-import type { LoomyWebModel, LoomyWebStatus } from './status-paths.ts'
+import type { LoomyWebModel, LoomyWebStatus, ProviderWebStatus } from './status-paths.ts'
 
 export { LOOMY_STATUS_PATH } from './status-paths.ts'
 export type { LoomyWebStatus } from './status-paths.ts'
@@ -35,6 +35,8 @@ export interface LoomyStatusRouteOptions {
    * explicit refresh only — the card's polling pass must stay cheap.
    */
   refresh?: () => Promise<void>
+  /** Sign-in state and guard counters for every provider this plugin serves. */
+  providers?: () => Promise<ProviderWebStatus[]>
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {
@@ -72,19 +74,22 @@ function loopbackRequest(req: IncomingMessage): boolean {
  */
 export async function loomyWebStatus(deps: LoomyStatusRouteOptions, force = false): Promise<LoomyWebStatus> {
   if (force) await deps.refresh?.()
+  const providers = await deps.providers?.().catch(() => undefined)
+  const extras = providers === undefined || providers.length === 0 ? {} : { providers }
   let credential: LoomyCredential | undefined
   try {
     credential = await deps.credential()
   } catch {
-    return { status: 'signed-out' }
+    return { status: 'signed-out', ...extras }
   }
-  if (credential === undefined) return { status: 'signed-out' }
+  if (credential === undefined) return { status: 'signed-out', ...extras }
   const models = deps.models?.()
   const status: LoomyWebStatus = {
     status: 'signed-in',
     modelCount: deps.modelCount(),
     ...models === undefined || models.length === 0 ? {} : { models },
     ...credential.maskedPhone === undefined ? {} : { account: credential.maskedPhone },
+    ...extras,
   }
   try {
     const points = await deps.points()

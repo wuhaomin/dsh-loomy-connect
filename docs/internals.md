@@ -23,23 +23,22 @@
 双面（宿主 + 浏览器）cordis 插件。
 
 ```
-┌─ 宿主端 (Node) ─────────────────────────────────────────┐
-│                                                        │
-│  catalog.ts ── 读取 Loomy 的模型清单                     │
-│      │                                                 │
-│      ▼                                                 │
-│  shim.ts ── 127.0.0.1:<随机端口>，Bearer 鉴权            │
-│      │        每次请求从磁盘解析 session                  │
-│      ▼                                                 │
-│  adapter.ts ── pi-ai provider ──► ctx.llm              │
-│                                                        │
-│  web-status.ts ── GET /plugins/dsh-loomy-connect/status │
-└────────────────────────┬───────────────────────────────┘
+┌─ 宿主端 (Node) ───────────────────────────────────────────────────┐
+│                                                                  │
+│  catalog.ts ── Loomy 模型清单 ──┐                                 │
+│  providers/workbuddy/* ─────────┼─► gateway.ts ──► guard.ts       │
+│  providers/trae/* ──────────────┘   127.0.0.1:<随机端口>          │
+│         │                           Bearer 鉴权 + 上游护栏        │
+│         ▼                                                        │
+│  adapter.ts / providers/adapter.ts ── pi-ai provider ──► ctx.llm │
+│                                                                  │
+│  web-status.ts ── GET /plugins/dsh-loomy-connect/status           │
+└────────────────────────┬─────────────────────────────────────────┘
                          │ 同源 JSON（不含任何 token）
-┌────────────────────────▼─ 浏览器端 ─────────────────────┐
-│  client/index.tsx ── slots.inject('settings.plugin.item')│
-│  LoomyPluginCard.tsx ── 渲染状态                         │
-└────────────────────────────────────────────────────────┘
+┌────────────────────────▼─ 浏览器端 ───────────────────────────────┐
+│  client/index.tsx ── slots.inject('settings.plugin.item')         │
+│  LoomyPluginCard.tsx ── 积分 / 模型 / 代理来源                     │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
 ## 宿主端
@@ -49,10 +48,15 @@
 | `src/auth.ts` | 定位并解析 Loomy 登录态（`session`、`userid`、已脱敏 `phone`） |
 | `src/catalog.ts` | 从 Loomy 清单解析 `provider.imodel.models`，保留输出含文本的模型，失败时回落内置固定列表 |
 | `src/upstream.ts` | 调用 Loomy 的 OpenAI 兼容端点，归一化请求体 |
-| `src/shim.ts` | 回环网关：注入凭据、透传 SSE、执行 host/origin/鉴权校验 |
-| `src/adapter.ts` | 构造 pi-ai provider 并注册进 DSH 的 `llm` seam |
+| `src/shim.ts` | 基于 `gateway.ts` 构建的 Loomy 回环网关 |
+| `src/gateway.ts` | 三路共用的回环网关：凭据注入、SSE 透传、host/origin/鉴权校验、护栏接入 |
+| `src/guard.ts` | 上游护栏：最小间隔、分钟/小时配额、并发上限、429/5xx 退避重试、熔断、请求头规范化 |
+| `src/adapter.ts` | 构造 Loomy 的 pi-ai provider 并注册进 DSH 的 `llm` seam |
+| `src/providers/adapter.ts` | WorkBuddy / Trae 共用的 pi-ai provider 工厂 |
+| `src/providers/workbuddy/*` | WorkBuddy 登录态、模型目录、上游客户端与 provider 组装 |
+| `src/providers/trae/*` | Trae 登录态、`tc` 本地解码、模型目录、SSE 转换与 provider 组装 |
 | `src/points.ts` | 从 LevelDB 读取 Loomy `localStorage` 中的积分缓存 |
-| `src/web-status.ts` | 组装并响应浏览器卡片的状态文档 |
+| `src/web-status.ts` | 组装并响应浏览器卡片的状态文档（含三路 provider 状态） |
 | `src/leveldb.ts` | 两端共用的 LevelDB `localStorage` 读取器 |
 
 网关监听 `127.0.0.1` 的随机空闲端口，使用进程内随机密钥。DSH 只持有该密钥；Loomy session token 在每次请求时于网关内部从磁盘解析，不外泄。
@@ -156,13 +160,13 @@ GET /plugins/dsh-loomy-connect/status
 
 仅接受 `GET`（否则 `405`）；`Host` 必须为 loopback，浏览器携带的 `Origin` 亦须为 loopback（否则 `403`）。响应不含凭据材料，错误消息经脱敏过滤。
 
-响应是以 `status` 为判别式的联合类型：
+响应是以 `status` 为判别式的联合类型，并可选携带三路 provider 的登录态与护栏计数：
 
 ```ts
 type LoomyWebStatus =
-  | { status: 'signed-out' }
-  | { status: 'signed-in'; account?: string; modelCount: number; points?: LoomyWebPoints; pointsError?: string }
-  | { status: 'error'; message: string }
+  | { status: 'signed-out'; providers?: ProviderWebStatus[] }
+  | { status: 'signed-in'; account?: string; modelCount: number; points?: LoomyWebPoints; pointsError?: string; providers?: ProviderWebStatus[] }
+  | { status: 'error'; message: string; providers?: ProviderWebStatus[] }
 ```
 
 ```ts
@@ -188,6 +192,20 @@ LevelDB 为追加写日志，同一键的旧值残留于文件中。`src/points.
 - 按目录 mtime/size 记忆化，避免轮询重复读取数 MB 日志；
 - 无缓存时返回 `undefined`，不伪造 `0`。
 
+## 多 provider 与上游护栏
+
+`cordis.patch.yml` 插入 `llm-loomy`、`llm-workbuddy`、`llm-trae` 三个 loader 条目，它们指向同一个插件模块；`apply()` 为每个启用的 provider 启动独立回环网关、独立 catalog 与独立 `UpstreamGuard`，分别注册 adapter 和 configurable provider。`Config.providers` 允许逐个关闭。
+
+| Provider | 登录态来源 | 上游端点 | 协议转换 |
+|---|---|---|---|
+| `loomy` | `auth-session.json` / LevelDB `loomy-auth-session` | `https://loomyad.xunfei.cn/api/v1` | OpenAI 兼容，`developer` → `system` |
+| `workbuddy` | `CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info` | `https://copilot.tencent.com` 或 `https://www.workbuddy.ai` | OpenAI 兼容，`developer` → `system`、`tool_choice` 扁平化、固定 CLI 头 |
+| `trae` | `<Trae 版本>/User/globalStorage/storage.json` 的 `iCubeAuthInfo://icube.cloudide` | `https://trae-api-cn.mchost.guru` 或 `https://a0ai-api-sg.byteintlapi.com` | OpenAI body → Trae `/api/ide/v1/chat`，Trae SSE → OpenAI chunk |
+
+WorkBuddy 与 Trae 的 token 刷新仅在内存生效，不回写桌面应用文件；Trae 设备标识从本机 `telemetry` 派生并保持进程内稳定，避免每次请求随机化触发风控。
+
+`UpstreamGuard` 在一次逻辑请求内只获取一个槽位，重试不放大流量；429/5xx 与传输错误按指数退避 + 抖动重试并尊重 `Retry-After`，连续失败打开熔断，冷却后半开探测。护栏拒绝时返回 `429`（配额）或 `503`（熔断），并带 `Retry-After`。所有环境变量与默认值见 [README.md](../README.md#账号保护防封号护栏)。
+
 ## 安全实现
 
 | 边界 | 实现位置 |
@@ -208,6 +226,11 @@ LevelDB 为追加写日志，同一键的旧值残留于文件中。`src/points.
 | `name`, `inject`, `Config`, `apply` | 插件入口 |
 | `createLoomyAdapter`, `LOOMY_PROVIDER`, `LoomyAdapter` | Provider 适配层 |
 | `createLoomyShim`, `resolveAuthFile`, `LoomyShim`, `LoomyShimOptions` | 网关 |
+| `createProviderGateway`, `redactUpstreamError`, `GatewayHandler`, `ProviderGateway` | 共用网关 |
+| `UpstreamGuard`, `GuardError`, `guardOptionsFromEnv`, `normalizeHeaders`, `parseRetryAfter`, `estimateRequestTokens` | 上游护栏 |
+| `createProviderGatewayAdapter`, `ProviderModel`, `ProviderAdapterOptions` | 非 Loomy provider 适配层 |
+| `createWorkBuddyProvider`, `WorkBuddyAuthStore`, `WorkBuddyUpstreamClient`, `WorkBuddyCatalog`, `parseWorkBuddyAuth`, `parseWorkBuddyModels`, `prepareWorkBuddyBody` | WorkBuddy 驱动 |
+| `createTraeProvider`, `TraeAuthStore`, `TraeUpstreamClient`, `TraeCatalog`, `createTraeSseTransformer`, `decodeTcValue`, `parseTraeAuthText`, `parseTraeModels`, `prepareTraeBody` | Trae 驱动 |
 | `LoomyCatalog`, `parseLoomyApiModels`, `parseLoomyModels`, `LoomyModel` | 模型发现 |
 | `defaultLoomyAuthPath`, `defaultLoomyConfigPath`, `LOOMY_AUTH_SESSION_KEY`, `extractLoomyAuthSessions`, `parseLoomyAuth`, `readLoomyCredential`, `readLoomySessionFromStorage`, `LoomyCredential` | 登录态 |
 | `LOOMY_API_BASE`, `LoomyUpstreamClient`, `prepareLoomyBody` | 上游客户端（对话与模型清单） |
@@ -220,13 +243,18 @@ LevelDB 为追加写日志，同一键的旧值残留于文件中。`src/points.
 
 | 路径 | 用途 |
 |---|---|
-| `cordis.patch.yml` | 插入 `llm-loomy` 条目的 DSH profile patch |
+| `cordis.patch.yml` | 插入 `llm-loomy` / `llm-workbuddy` / `llm-trae` 条目的 DSH profile patch |
 | `src/index.ts` | 插件入口：`name` / `inject` / `Config` / `apply` |
 | `src/auth.ts` | 只读读取 Loomy 登录态、平台路径探测 |
 | `src/catalog.ts` | 模型发现：接口优先，配置文件与内置快照兜底 |
 | `src/upstream.ts` | 调用 Loomy 上游、归一化请求体 |
-| `src/shim.ts` | 带凭据保护的回环网关 |
-| `src/adapter.ts` | 注册进 DSH `llm` seam 的 pi-ai provider |
+| `src/shim.ts` | Loomy 回环网关（委托 `gateway.ts`） |
+| `src/gateway.ts` | 三路共用的回环网关 |
+| `src/guard.ts` | 三路共用的限速、并发、配额、退避与熔断护栏 |
+| `src/adapter.ts` | 注册进 DSH `llm` seam 的 Loomy pi-ai provider |
+| `src/providers/adapter.ts` | WorkBuddy / Trae 的 pi-ai provider 工厂 |
+| `src/providers/workbuddy/` | WorkBuddy 登录态、模型清单、上游客户端与 provider |
+| `src/providers/trae/` | Trae 登录态、本地 `tc` 解码、SSE 转换、上游客户端与 provider |
 | `src/loopback.ts` | 共用的 loopback Host/Origin 校验 |
 | `src/points.ts` | 从 Loomy LevelDB `localStorage` 读积分 |
 | `src/leveldb.ts` | LevelDB `localStorage` 读取器（登录态与积分共用） |

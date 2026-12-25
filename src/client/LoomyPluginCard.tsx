@@ -23,7 +23,7 @@ import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-settings-plugins/client'
 import { LOOMY_STATUS_PATH } from '../status-paths.ts'
-import type { LoomyWebModel, LoomyWebStatus } from '../status-paths.ts'
+import type { LoomyWebModel, LoomyWebStatus, ProviderWebStatus } from '../status-paths.ts'
 import type { LoomySettingsKey } from './locales.ts'
 import { CSS } from './card-css.ts'
 
@@ -143,14 +143,44 @@ function PointsTile({ label, value, hint }: { label: string; value: number; hint
   )
 }
 
+/** One provider row in the "代理来源" tab: sign-in state, models and guard counters. */
+function renderProviderRow(provider: ProviderWebStatus, t: LoomyPluginCardInjected['t']): ReactElement {
+  const guard = provider.guard
+  return (
+    <div key={provider.id} className={CSS.listItem}>
+      <span className={CSS.listMain}>
+        <StateDot state={provider.state === 'signed-in' ? 'done' : 'idle'} />
+        <span className={CSS.listName}>{provider.displayName}</span>
+        <span className={CSS.listNote}>
+          {provider.state === 'signed-in'
+            ? provider.account === undefined ? t('sourceSignedIn') : provider.account
+            : t('sourceSignedOut')}
+        </span>
+        <span className={CSS.listNote}>{t('sourceModels', { count: provider.modelCount })}</span>
+      </span>
+      {guard === undefined
+        ? null
+        : <span className={CSS.listMeta}>
+            <span className={CSS.ctx}>
+              {t('sourceGuard', {
+                hour: guard.requestsLastHour,
+                blocked: guard.rejected,
+                circuit: guard.circuit,
+              })}
+            </span>
+          </span>}
+    </div>
+  )
+}
+
 /** Render Loomy sign-in state and points as one expandable card. */
 export function LoomyPluginCard({ t }: LoomyPluginCardProps): ReactElement {
   if (t === undefined) throw new Error('Loomy plugin card requires its translation function')
   const [open, setOpen] = useState(false)
   const [status, setStatus] = useState<LoomyWebStatus>({ status: 'signed-out' })
   const [busy, setBusy] = useState(false)
-  /** Which of the two tabs (积分 / 模型) is showing. */
-  const [tab, setTab] = useState<'account' | 'models'>('account')
+  /** Which tab (积分 / 模型 / 代理来源) is showing. */
+  const [tab, setTab] = useState<'account' | 'models' | 'sources'>('account')
   const mounted = useRef(true)
   useEffect(() => {
     mounted.current = true
@@ -223,6 +253,8 @@ export function LoomyPluginCard({ t }: LoomyPluginCardProps): ReactElement {
   const rawUpdatedAt = status.status === 'signed-in' ? status.points?.updatedAt : undefined
   const updatedMs = rawUpdatedAt === undefined ? undefined : Date.parse(rawUpdatedAt)
   const models = status.status === 'signed-in' ? status.models : undefined
+  const providers = status.providers
+  const hasTabs = status.status === 'signed-in' || (providers !== undefined && providers.length > 0)
   // The list also carries image generators the provider never serves, so the
   // count in the tag and the row count differ unless both are explained.
   return (
@@ -264,30 +296,53 @@ export function LoomyPluginCard({ t }: LoomyPluginCardProps): ReactElement {
                 </Button>
               </div>
             </div>
-            {status.status === 'signed-in'
+            {hasTabs
               ? (
                 <>
                   <div className={CSS.tabs} role="tablist">
+                    {status.status === 'signed-in'
+                      ? <>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={tab === 'account'}
+                            className={withModifier(CSS.tab, CSS.tabActive, tab === 'account')}
+                            onClick={() => setTab('account')}
+                          >
+                            {t('tabPoints')}
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={tab === 'models'}
+                            className={withModifier(CSS.tab, CSS.tabActive, tab === 'models')}
+                            onClick={() => setTab('models')}
+                          >
+                            {t('tabModels')}
+                          </button>
+                        </>
+                      : null}
                     <button
                       type="button"
                       role="tab"
-                      aria-selected={tab === 'account'}
-                      className={withModifier(CSS.tab, CSS.tabActive, tab === 'account')}
-                      onClick={() => setTab('account')}
+                      aria-selected={tab === 'sources'}
+                      className={withModifier(CSS.tab, CSS.tabActive, tab === 'sources')}
+                      onClick={() => setTab('sources')}
                     >
-                      {t('tabPoints')}
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={tab === 'models'}
-                      className={withModifier(CSS.tab, CSS.tabActive, tab === 'models')}
-                      onClick={() => setTab('models')}
-                    >
-                      {t('tabModels')}
+                      {t('tabSources')}
                     </button>
                   </div>
-                  {tab === 'account'
+                  {tab === 'sources' || status.status !== 'signed-in'
+                    ? (
+                      <div className={CSS.section}>
+                        <h3 className={CSS.heading}>{t('tabSources')}</h3>
+                        {providers === undefined
+                          ? null
+                          : <div className={CSS.list}>{providers.map(provider => renderProviderRow(provider, t))}</div>}
+                        <p className={CSS.hint}>{t('sourceHint')}</p>
+                      </div>
+                    )
+                    : status.status === 'signed-in' && tab === 'account'
                     ? (
                       <>
                         {/* 登录态与账号在卡片顶部的状态行里已展示（StateDot + label），
@@ -322,7 +377,8 @@ export function LoomyPluginCard({ t }: LoomyPluginCardProps): ReactElement {
                         </div>
                       </>
                     )
-                    : (
+                    : status.status === 'signed-in'
+                    ? (
                       <div className={CSS.section}>
                         <div className={CSS.row}>
                           <h3 className={CSS.heading}>{t('modelsHeading')}</h3>
@@ -344,7 +400,8 @@ export function LoomyPluginCard({ t }: LoomyPluginCardProps): ReactElement {
                             </>
                           )}
                       </div>
-                    )}
+                    )
+                    : null}
                 </>
               )
               : null}

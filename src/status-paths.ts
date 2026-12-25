@@ -32,9 +32,32 @@ export interface LoomyWebModel {
   contextWindow?: number
 }
 
+/** A provider's guard counters, safe to display without any credential data. */
+export interface GuardWebStats {
+  requests: number
+  rejected: number
+  retries: number
+  failures: number
+  circuit: 'closed' | 'open' | 'half-open'
+  requestsLastMinute: number
+  requestsLastHour: number
+  tokensLastHour: number
+  active: number
+}
+
+/** One of the providers this plugin exposes to DSH. */
+export interface ProviderWebStatus {
+  id: 'loomy' | 'workbuddy' | 'trae'
+  displayName: string
+  state: 'signed-in' | 'signed-out'
+  account?: string
+  modelCount: number
+  guard?: GuardWebStats
+}
+
 /** The JSON document the plugin card renders. */
 export type LoomyWebStatus =
-  | { status: 'signed-out' }
+  | { status: 'signed-out'; providers?: ProviderWebStatus[] }
   | {
     status: 'signed-in'
     /** Masked sign-in identity (Loomy stores a masked phone number). */
@@ -45,5 +68,6 @@ export type LoomyWebStatus =
     models?: LoomyWebModel[]
     points?: LoomyWebPoints
     pointsError?: string
+    providers?: ProviderWebStatus[]
   }
-  | { status: 'error'; message: string }
+  | { status: 'error'; message: string; providers?: ProviderWebStatus[] }
